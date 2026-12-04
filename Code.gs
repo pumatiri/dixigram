@@ -8,13 +8,13 @@
 
 const DIXI = Object.freeze({
   APP_NAME: 'DIXIGRAM',
-  VERSION: '1.2.0',
+  VERSION: '1.6.0',
   TIMEZONE: 'Asia/Jakarta',
 
   // URL publik aplikasi (mis. GitHub Pages). Dipakai untuk tautan di email
   // dan favicon. Contoh: 'https://namakamu.github.io/dixigram/'
   // Kosongkan bila aplikasi hanya dibuka lewat URL /exec.
-  PUBLIC_URL: '',
+  PUBLIC_URL: 'https://pumatiri.github.io/dixigram/',
 
   // ---------------------------------------------------------------
   // ADMIN
@@ -91,9 +91,22 @@ function doGet(e) {
   return output;
 }
 
+/**
+ * Alamat publik aplikasi (mis. GitHub Pages) untuk tautan email dan favicon.
+ * Urutan: DIXI.PUBLIC_URL di file ini → Admin → Pengaturan → "Alamat aplikasi".
+ * Kosong berarti memakai URL Apps Script (/exec).
+ */
 function publicBaseUrl_() {
-  const url = String(DIXI.PUBLIC_URL || '').trim();
-  if (!/^https:\/\//.test(url)) return '';
+  const fromCode = cleanPublicUrl_(DIXI.PUBLIC_URL);
+  if (fromCode) return fromCode;
+  try { return getSettings_().publicUrl || ''; } catch (err) { return ''; }
+}
+
+/** '' bila kosong, null bila tidak valid, selain itu URL rapi berakhiran '/'. */
+function cleanPublicUrl_(value) {
+  const url = String(value || '').trim();
+  if (!url) return '';
+  if (url.length > 300 || !/^https:\/\/[^\s\/?#]+\.[^\s\/?#]+(\/[^\s]*)?$/i.test(url)) return null;
   return url.replace(/[#?].*$/, '').replace(/\/?$/, '/');
 }
 
@@ -109,6 +122,7 @@ function setupDixigram() {
   const ss = getDatabase_();
   getSecret_();
   getSettings_();
+  getMissionSheet_(true);
   const url = ss.getUrl();
   Logger.log('Database DIXIGRAM siap: ' + url);
   Logger.log('Admin terdaftar di konfigurasi: ' + (getConfiguredAdminEmails_().join(', ') || '(belum ada)'));
@@ -288,7 +302,9 @@ function buildBootstrap_(session) {
     achievements: achievements,
     achievementCatalog: getAchievementMeta_(),
     leaderboard: buildLeaderboard_(session),
-    wordOfDay: getWordOfDay_()
+    wordOfDay: getWordOfDay_(),
+    survey: surveyPublic_(),
+    missions: buildMissions_(session)
   };
 
   if (session.role === 'admin') {
