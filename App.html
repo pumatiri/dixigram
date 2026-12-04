@@ -43,6 +43,8 @@ var DIXI_STATE = {
 };
 
 var DIXI_REVEAL_OBSERVER = null;
+var DIXI_DONATION = null;   // data jendela donasi (diambil sekali saat dibuka)
+var DIXI_REFRESHING = false;
 
 /* =========================================================================
    API CLIENT
@@ -304,6 +306,96 @@ function getSettingsPublic() {
   return (DIXI_STATE.boot && DIXI_STATE.boot.settings) || {
     requireApproval: true, registrationOpen: true, announcement: '', announcementTone: 'info', guestLimit: 2
   };
+}
+
+function donationOn() {
+  return getSettingsPublic().donationEnabled !== false;
+}
+
+/* =========================================================================
+   DONASI (QRIS)
+   ========================================================================= */
+
+function openDonation() {
+  closeUserMenu();
+  openModal({
+    title: 'Dukung DIXIGRAM',
+    subtitle: 'Donasi sukarela via QRIS',
+    cardClass: 'modal-card--donate',
+    focus: false,
+    body: '<div id="donate-body">' + (DIXI_DONATION ? donationBodyHTML(DIXI_DONATION) : donationLoadingHTML()) + '</div>'
+  });
+  if (DIXI_DONATION) return;
+  apiCall('apiDonation', DIXI_STATE.token || null)
+    .then(function (data) {
+      DIXI_DONATION = data;
+      var box = document.getElementById('donate-body');
+      if (box) box.innerHTML = donationBodyHTML(data);
+    })
+    .catch(function (err) {
+      var box = document.getElementById('donate-body');
+      if (box) box.innerHTML = '<div class="donate-error">' + icon('wifi-off') + '<p>' + esc(err.message || 'Gagal memuat kode QRIS.') + '</p>' +
+        '<button class="btn btn-ghost btn-sm" data-action="donate-retry">' + icon('rotate') + ' Coba lagi</button></div>';
+    });
+}
+
+function donationLoadingHTML() {
+  return '<div class="donate-loading"><span class="spinner" aria-hidden="true"></span><span>Memuat kode QRIS…</span></div>';
+}
+
+function donationBodyHTML(d) {
+  return '<p class="donate-msg">' + esc(d.message) + '</p>' +
+    '<figure class="donate-qr">' +
+      '<img src="' + d.image + '" alt="Kode QRIS donasi atas nama ' + esc(d.merchant) + '" width="852" height="1083" decoding="async">' +
+    '</figure>' +
+    '<div class="donate-to">' + icon('shield') + '<span>Penerima: <strong>' + esc(d.merchant) + '</strong>' + (d.org ? ' · ' + esc(d.org) : '') + '</span></div>' +
+    '<ol class="donate-steps">' +
+      '<li>Buka aplikasi m-banking atau e-wallet yang mendukung QRIS (mis. GoPay, OVO, DANA, ShopeePay, LinkAja).</li>' +
+      '<li>Pindai kode di atas. Bila DIXIGRAM terbuka di HP yang sama, simpan gambarnya dulu lalu pilih dari galeri di menu scan.</li>' +
+      '<li>Isi nominal seikhlasnya, pastikan nama penerima <strong>' + esc(d.merchant) + '</strong>, lalu bayar.</li>' +
+    '</ol>' +
+    '<div class="donate-actions">' +
+      '<a class="btn btn-primary" href="' + d.image + '" download="QRIS-Donasi-DIXIGRAM.png">' + icon('download') + ' Simpan gambar QRIS</a>' +
+      (d.imageUrl ? '<a class="btn btn-ghost" href="' + esc(d.imageUrl) + '" target="_blank" rel="noopener">' + icon('link') + ' Buka di tab baru</a>' : '') +
+    '</div>' +
+    '<p class="donate-note">' + icon('heart') + '<span>Donasi tidak mengubah akses. Semua fitur tetap sama, dengan atau tanpa donasi. Terima kasih atas dukunganmu!</span></p>';
+}
+
+/* =========================================================================
+   MUAT ULANG MANUAL
+   ========================================================================= */
+
+/** Tombol refresh: ambil ulang data akun, progres, peringkat, dan panel admin. */
+function manualRefresh() {
+  if (DIXI_REFRESHING) return;
+  DIXI_REFRESHING = true;
+  closeUserMenu();
+  setRefreshButtons(true);
+  if (DIXI_STATE.admin) markAdminStale();
+  DIXI_DONATION = null;
+  refreshBoot(false)
+    .then(function () {
+      DIXI_LAST_PING = Date.now();
+      if (DIXI_STATE.route.name === 'admin' && typeof ensureAdminLoaded === 'function') ensureAdminLoaded(true);
+    })
+    .catch(function (err) {
+      toast('Gagal memuat ulang', (err && err.message) || 'Periksa koneksi internet, lalu coba lagi.', 'error');
+    })
+    .then(function () {
+      DIXI_REFRESHING = false;
+      setRefreshButtons(false);
+    });
+}
+
+function setRefreshButtons(busy) {
+  Array.prototype.forEach.call(document.querySelectorAll('[data-action="refresh-app"]'), function (btn) {
+    btn.classList.toggle('is-refreshing', busy);
+    btn.setAttribute('aria-busy', busy ? 'true' : 'false');
+  });
+}
+
+function refreshButtonHTML() {
+  return '<button class="icon-btn topbar-refresh' + (DIXI_REFRESHING ? ' is-refreshing' : '') + '" data-action="refresh-app" title="Muat ulang data" aria-label="Muat ulang data">' + icon('rotate') + '</button>';
 }
 
 function adminPendingCount() {
@@ -710,6 +802,8 @@ function applyQuizCompletion(payload) {
   getViewAchievements().forEach(function (a) { if (a.unlocked) before[a.id] = true; });
 
   if (payload.quota) setQuota(payload.quota);
+  DIXI_STATE.missionsJustCompleted = [];
+  if (payload.missions && typeof noteMissionChanges === 'function') noteMissionChanges(payload.missions);
   if (payload.isGuest) {
     recordGuestResult(payload.result);
   } else {
@@ -891,7 +985,24 @@ function refreshBoot(silent) {
   });
 }
 
+/**
+ * Tautan seperti .../#/admin (dari email atau halaman GitHub) membawa hash di
+ * halaman luar Apps Script; bingkai aplikasi mulai tanpa hash. Salin ke dalam.
+ */
+function adoptOuterHash() {
+  try {
+    if (window.location.hash || !window.google || !google.script || !google.script.url) return;
+    google.script.url.getLocation(function (loc) {
+      var hash = String(loc && loc.hash || '').replace(/^#/, '');
+      if (!hash || hash.indexOf('/') !== 0 || window.location.hash) return;
+      try { history.replaceState(null, '', '#' + hash); } catch (err) { window.location.hash = hash; return; }
+      if (!DIXI_STATE.booting && DIXI_STATE.boot) handleRouteChange();
+    });
+  } catch (err) { /* abaikan */ }
+}
+
 function bootDixi() {
+  adoptOuterHash();
   var hadToken = !!readToken();
   DIXI_STATE.booting = true;
   DIXI_STATE.bootError = '';
@@ -984,7 +1095,7 @@ function routeFromLocation() {
     }
     return { name: 'admin', params: { tab: decodeURIComponent(parts[1] || '') } };
   }
-  if (['dashboard', 'grammar', 'vocabulary', 'progress', 'achievements', 'leaderboard', 'landing'].indexOf(name) !== -1) {
+  if (['dashboard', 'grammar', 'vocabulary', 'progress', 'achievements', 'leaderboard', 'landing', 'angket', 'tantangan', 'cara-bermain'].indexOf(name) !== -1) {
     return { name: name, params: {} };
   }
   return { name: 'dashboard', params: {} };
@@ -1064,6 +1175,7 @@ function renderRoute() {
   if (route.name === 'admin' && typeof ensureAdminLoaded === 'function') {
     ensureAdminLoaded();
   }
+  if (typeof maybeShowHowTo === 'function') maybeShowHowTo();
 }
 
 function pageTitle(name) {
@@ -1075,7 +1187,10 @@ function pageTitle(name) {
     achievements: 'Pencapaian',
     leaderboard: 'Peringkat',
     lesson: 'Materi',
-    admin: 'Panel Admin'
+    admin: 'Panel Admin',
+    angket: 'Angket Penelitian',
+    tantangan: 'Misi & Tantangan',
+    'cara-bermain': 'Cara Bermain'
   };
   return titles[name] || 'DIXIGRAM';
 }
@@ -1094,6 +1209,9 @@ function renderAppShell() {
           announcementHTML() +
           (guest ? guestBannerHTML() : (isPending() ? pendingBannerHTML() : '')) +
           '<div class="view" data-page="' + esc(active) + '">' + page + '</div>' +
+          (active !== 'admin' && active !== 'angket' && typeof surveySectionHTML === 'function'
+            ? '<div class="app-survey">' + surveySectionHTML('app') + '</div>'
+            : '') +
         '</div>' +
       '</main>' +
     '</div>' +
@@ -1111,6 +1229,9 @@ function renderCurrentPage() {
   if (route.name === 'progress') return renderProgressPage();
   if (route.name === 'achievements') return renderAchievementsPage();
   if (route.name === 'leaderboard') return renderLeaderboardPage();
+  if (route.name === 'tantangan' && typeof renderMissionsPage === 'function') return renderMissionsPage();
+  if (route.name === 'cara-bermain' && typeof renderHowToPlayPage === 'function') return renderHowToPlayPage();
+  if (route.name === 'angket' && typeof renderSurveyPage === 'function') return renderSurveyPage();
   if (route.name === 'admin' && typeof renderAdminPage === 'function') return renderAdminPage();
   if (route.name === 'lesson') {
     var key = route.params.track + ':' + route.params.moduleId;
@@ -1195,6 +1316,7 @@ function sidebarHTML(active) {
       navItem('dashboard', 'dashboard', 'Dashboard', active) +
       navItem('grammar', 'book-open', 'Grammar', active) +
       navItem('vocabulary', 'languages', 'Vocabulary', active) +
+      navItem('tantangan', 'target', 'Misi & tantangan', active, missionBadgeCount()) +
       '<div class="nav-label">Perkembangan</div>' +
       navItem('progress', 'chart', 'Progres', active) +
       navItem('achievements', 'award', 'Pencapaian', active) +
@@ -1203,8 +1325,12 @@ function sidebarHTML(active) {
         ? '<div class="nav-label">Admin</div>' + navItem('admin', 'shield', 'Panel admin', active, adminPendingCount())
         : '') +
       '<div class="nav-label">Lainnya</div>' +
+      navItem('cara-bermain', 'help', 'Cara bermain', active) +
       '<button class="nav-item" data-action="search">' + icon('search') + ' Cari materi <span class="nav-count">Ctrl K</span></button>' +
       '<button class="nav-item" data-action="settings">' + icon('settings') + ' Pengaturan</button>' +
+      '<button class="nav-item" data-action="refresh-app">' + icon('rotate') + ' Muat ulang data</button>' +
+      (donationOn() ? '<button class="nav-item nav-item--donate" data-action="donate">' + icon('heart') + ' Dukung DIXIGRAM</button>' : '') +
+      '<button class="nav-item' + (active === 'angket' ? ' is-active' : '') + '" data-action="survey-open">' + icon('clipboard') + ' Angket penelitian</button>' +
     '</nav>' +
     '<div class="sidebar-foot">' +
       '<div class="side-streak">' +
@@ -1228,13 +1354,17 @@ function sidebarHTML(active) {
   '</aside>';
 }
 
+function missionBadgeCount() {
+  return typeof missionsClaimableCount === 'function' ? missionsClaimableCount() : 0;
+}
+
 function navItem(route, iconName, label, active, badge) {
   var lessonTrack = DIXI_STATE.route.name === 'lesson' ? DIXI_STATE.route.params.track : '';
   var isActive = active === route || (active === 'lesson' && lessonTrack === route);
   return '<a class="nav-item ' + (isActive ? 'is-active' : '') + '" href="#/' + route + '" data-route="#/' + route + '"' +
     (isActive ? ' aria-current="page"' : '') + '>' +
     icon(iconName) + ' ' + label +
-    (badge !== undefined ? '<span class="nav-badge" data-admin-badge' + (badge ? '' : ' hidden') + '>' + (badge || '') + '</span>' : '') +
+    (badge !== undefined ? '<span class="nav-badge' + (route === 'tantangan' ? ' nav-badge--ok' : '') + '"' + (route === 'admin' ? ' data-admin-badge' : '') + (badge ? '' : ' hidden') + '>' + (badge || '') + '</span>' : '') +
   '</a>';
 }
 
@@ -1254,7 +1384,9 @@ function topbarHTML() {
     '<div class="topbar-actions">' +
       '<button class="icon-btn topbar-search-btn" data-action="search" aria-label="Cari materi">' + icon('search') + '</button>' +
       '<span class="topbar-streak" title="Streak belajar">' + icon('flame') + streak + '</span>' +
+      refreshButtonHTML() +
       adminBellHTML() +
+      (donationOn() ? '<button class="icon-btn topbar-donate" data-action="donate" title="Dukung DIXIGRAM" aria-label="Donasi">' + icon('heart') + '</button>' : '') +
       themeSwitchHTML() +
       fullscreenButtonHTML() +
       '<span class="topbar-divider"></span>' +
@@ -1283,8 +1415,14 @@ function userMenuHTML(profile, guest) {
             '<button class="user-menu-item" data-route="#/admin">' + icon('shield') + ' Panel admin</button>' : '') +
         (isPending() ? '<button class="user-menu-item" data-action="check-status">' + icon('rotate') + ' Cek status validasi</button>' : '') +
         '<button class="user-menu-item" data-route="#/progress">' + icon('chart') + ' Progres saya</button>' +
+        '<button class="user-menu-item" data-route="#/achievements">' + icon('award') + ' Pencapaian</button>' +
         '<button class="user-menu-item" data-action="settings">' + icon('settings') + ' Pengaturan</button>') +
+    '<button class="user-menu-item" data-route="#/tantangan">' + icon('target') + ' Misi & tantangan' +
+      (missionBadgeCount() ? '<span class="nav-badge nav-badge--ok">' + missionBadgeCount() + '</span>' : '') + '</button>' +
+    '<button class="user-menu-item" data-route="#/cara-bermain">' + icon('help') + ' Cara bermain</button>' +
     '<button class="user-menu-item" data-action="toggle-theme">' + icon(DIXI_STATE.theme === 'dark' ? 'sun' : 'moon') + ' Ganti tema</button>' +
+    '<button class="user-menu-item" data-action="refresh-app">' + icon('rotate') + ' Muat ulang data</button>' +
+    (donationOn() ? '<button class="user-menu-item user-menu-item--donate" data-action="donate">' + icon('heart') + ' Donasi</button>' : '') +
     (guest
       ? ''
       : '<button class="user-menu-item user-menu-item--danger" data-action="logout">' + icon('log-out') + ' Keluar</button>') +
@@ -1310,7 +1448,7 @@ function bottomNavHTML(active) {
     { route: 'dashboard', icon: 'dashboard', label: 'Beranda' },
     { route: 'grammar', icon: 'book-open', label: 'Grammar' },
     { route: 'vocabulary', icon: 'languages', label: 'Vocab' },
-    { route: 'progress', icon: 'chart', label: 'Progres' },
+    { route: 'tantangan', icon: 'target', label: 'Misi', dot: missionBadgeCount() },
     isAdmin()
       ? { route: 'admin', icon: 'shield', label: 'Admin', badge: adminPendingCount() }
       : { route: 'leaderboard', icon: 'trophy', label: 'Rank' }
@@ -1322,6 +1460,7 @@ function bottomNavHTML(active) {
       return '<a class="bottom-nav-item ' + (isActive ? 'is-active' : '') + '" href="#/' + item.route + '" data-route="#/' + item.route + '"' +
         (isActive ? ' aria-current="page"' : '') + '>' +
         icon(item.icon) + '<span>' + item.label + '</span>' +
+        (item.dot ? '<i class="bottom-nav-badge bottom-nav-badge--ok">' + item.dot + '</i>' : '') +
         (item.badge !== undefined ? '<i class="bottom-nav-badge" data-admin-badge' + (item.badge ? '' : ' hidden') + '>' + (item.badge || '') + '</i>' : '') + '</a>';
     }).join('') +
   '</div></nav>';
@@ -1510,8 +1649,8 @@ function openAuth(mode) {
       '<h3>Belajar dengan<br><span>ritme kamu sendiri.</span></h3>' +
       '<p>Satu akun membuka semua modul, progress permanen, XP, streak, dan papan peringkat.</p>' +
       '<ul class="auth-art-list">' +
-        '<li>' + icon('check') + ' ' + ((DIXI_STATE.boot && DIXI_STATE.boot.stats && DIXI_STATE.boot.stats.modules) || 24) + ' modul · ' +
-          ((DIXI_STATE.boot && DIXI_STATE.boot.stats && DIXI_STATE.boot.stats.questions) || 192) + ' soal latihan</li>' +
+        '<li>' + icon('check') + ' ' + ((DIXI_STATE.boot && DIXI_STATE.boot.stats && DIXI_STATE.boot.stats.modules) || 40) + ' modul · ' +
+          ((DIXI_STATE.boot && DIXI_STATE.boot.stats && DIXI_STATE.boot.stats.questions) || 320) + ' soal latihan</li>' +
         '<li>' + icon('check') + ' Grammar & vocabulary level A1–B2</li>' +
         '<li>' + icon('check') + ' XP, level, dan streak harian</li>' +
         (getSettingsPublic().requireApproval ? '<li>' + icon('shield') + ' Akun divalidasi admin agar komunitas tetap aman</li>' : '') +
@@ -1962,7 +2101,7 @@ function openUpsell(reason, moduleTitle) {
       '<div class="confirm-copy">' + esc(text) + '</div>' +
     '</div>' +
     '<div class="access-list" style="margin:18px 0 0;">' +
-      '<li>' + icon('check') + ' ' + ((DIXI_STATE.boot && DIXI_STATE.boot.stats && DIXI_STATE.boot.stats.modules) || 24) + ' modul · ' + ((DIXI_STATE.boot && DIXI_STATE.boot.stats && DIXI_STATE.boot.stats.questions) || 192) + ' soal</li>' +
+      '<li>' + icon('check') + ' ' + ((DIXI_STATE.boot && DIXI_STATE.boot.stats && DIXI_STATE.boot.stats.modules) || 40) + ' modul · ' + ((DIXI_STATE.boot && DIXI_STATE.boot.stats && DIXI_STATE.boot.stats.questions) || 320) + ' soal</li>' +
       '<li>' + icon('check') + ' XP, level, streak, dan pencapaian</li>' +
       '<li>' + icon('check') + ' Progres tersimpan di akun</li>' +
     '</div>',
@@ -2046,10 +2185,25 @@ function setTheme(theme) {
   document.documentElement.setAttribute('data-theme', DIXI_STATE.theme);
   try { localStorage.setItem(DIXI_THEME_KEY, DIXI_STATE.theme); } catch (err) { /* abaikan */ }
   var meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', DIXI_STATE.theme === 'dark' ? '#080b14' : '#f4f2ec');
+  if (meta) meta.setAttribute('content', DIXI_STATE.theme === 'dark' ? '#1a1828' : '#f1eef8');
   var menuTheme = document.querySelector('.user-menu-item[data-action="toggle-theme"]');
   if (menuTheme) menuTheme.innerHTML = icon(DIXI_STATE.theme === 'dark' ? 'sun' : 'moon') + ' Ganti tema';
   updateThemeControls();
+}
+
+function glassMode() {
+  return document.documentElement.getAttribute('data-glass') === 'lite' ? 'lite' : 'full';
+}
+
+function setGlassMode(mode) {
+  var next = mode === 'lite' ? 'lite' : 'full';
+  document.documentElement.setAttribute('data-glass', next);
+  try { localStorage.setItem('dixigram:glass', next); } catch (err) { /* abaikan */ }
+  document.querySelectorAll('[data-action="glass-mode"]').forEach(function (btn) {
+    var on = btn.getAttribute('data-mode') === next;
+    btn.classList.toggle('is-active', on);
+    btn.setAttribute('aria-checked', String(on));
+  });
 }
 
 function setTextSize(size) {
@@ -2360,7 +2514,24 @@ function bindGlobalEvents() {
     }
     if (action === 'goal-option') { handleGoalOption(actionEl); return; }
     if (action === 'text-size') { setTextSize(actionEl.getAttribute('data-size')); return; }
+    if (action === 'glass-mode') { setGlassMode(actionEl.getAttribute('data-mode')); return; }
     if (action === 'change-password') { openChangePassword(); return; }
+    if (action === 'refresh-app') { manualRefresh(); return; }
+    if (action === 'donate') { closeLandingMenu(); openDonation(); return; }
+    if (action === 'donate-retry') {
+      var donateBox = document.getElementById('donate-body');
+      if (donateBox) donateBox.innerHTML = donationLoadingHTML();
+      DIXI_DONATION = null;
+      apiCall('apiDonation', DIXI_STATE.token || null).then(function (data) {
+        DIXI_DONATION = data;
+        var box = document.getElementById('donate-body');
+        if (box) box.innerHTML = donationBodyHTML(data);
+      }).catch(function (err) {
+        var box = document.getElementById('donate-body');
+        if (box) box.innerHTML = '<div class="donate-error"><p>' + esc(err.message || 'Gagal memuat kode QRIS.') + '</p></div>';
+      });
+      return;
+    }
     if (action === 'check-status') {
       if (DIXI_STATE.modal) closeModal();
       closeUserMenu();
@@ -2397,6 +2568,8 @@ function bindGlobalEvents() {
       return;
     }
 
+    if (typeof handlePlayAction === 'function' && handlePlayAction(action, actionEl, event)) return;
+    if (typeof handleSurveyAction === 'function' && handleSurveyAction(action, actionEl, event)) return;
     if (typeof handleViewAction === 'function' && handleViewAction(action, actionEl, event)) return;
     if (typeof handleAdminAction === 'function' && handleAdminAction(action, actionEl, event)) return;
     if (typeof handleQuizAction === 'function' && handleQuizAction(action, actionEl, event)) return;
@@ -2525,7 +2698,7 @@ function initDixi() {
   try { savedText = localStorage.getItem(DIXI_TEXT_KEY) || 'md'; } catch (err) { savedText = 'md'; }
   setTextSize(savedText);
   var meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', DIXI_STATE.theme === 'dark' ? '#080b14' : '#f4f2ec');
+  if (meta) meta.setAttribute('content', DIXI_STATE.theme === 'dark' ? '#1a1828' : '#f1eef8');
   bindGlobalEvents();
   updateThemeControls();
   updateFullscreenControls();
